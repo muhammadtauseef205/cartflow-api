@@ -1,5 +1,6 @@
+import net from "node:net";
 import type { Request } from "express";
-import { ipKeyGenerator, rateLimit, type Options } from "express-rate-limit";
+import { rateLimit, type Options } from "express-rate-limit";
 import { env } from "../config/env.js";
 
 function extractFirstIp(
@@ -9,6 +10,15 @@ function extractFirstIp(
   if (!raw) return null;
   const first = raw.split(",")[0]?.trim();
   return first || null;
+}
+
+function normalizeIp(ip: string): string {
+  const stripped = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+  if (net.isIPv6(stripped)) {
+    // Group IPv6 clients by /64 network prefix so rotating host bits cannot bypass limits
+    return stripped.split(":").slice(0, 4).join(":") + "::/64";
+  }
+  return stripped;
 }
 
 /**
@@ -30,7 +40,7 @@ export function getClientIp(req: Request): string {
     req.socket.remoteAddress ??
     "unknown";
 
-  return rawIp === "unknown" ? rawIp : ipKeyGenerator(rawIp);
+  return rawIp === "unknown" ? rawIp : normalizeIp(rawIp);
 }
 
 export function createApiRateLimiter(overrides: Partial<Options> = {}) {
@@ -40,7 +50,7 @@ export function createApiRateLimiter(overrides: Partial<Options> = {}) {
     standardHeaders: "draft-7",
     legacyHeaders: false,
     keyGenerator: getClientIp,
-    validate: { xForwardedForHeader: false },
+    validate: false,
     skip: () => env.isTest,
     message: {
       success: false,
@@ -60,7 +70,7 @@ export function createAuthRateLimiter(overrides: Partial<Options> = {}) {
     standardHeaders: "draft-7",
     legacyHeaders: false,
     keyGenerator: getClientIp,
-    validate: { xForwardedForHeader: false },
+    validate: false,
     skip: () => env.isTest,
     message: {
       success: false,
