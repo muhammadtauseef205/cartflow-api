@@ -3,11 +3,13 @@ import { AppError } from "../errors/AppError.js";
 import {
   generateRefreshToken,
   hashToken,
+  REFRESH_GRACE_WINDOW_MS,
   signAccessToken,
 } from "../lib/tokens.js";
 import {
   authRepository,
   type IAuthRepository,
+  type RefreshTokenRecord,
   type UserRecord,
 } from "../repositories/auth.repository.js";
 import type { LoginInput, RegisterInput } from "../schemas/auth.schema.js";
@@ -25,7 +27,10 @@ function toPublicUser(user: UserRecord) {
 }
 
 export class AuthService {
-  constructor(private readonly repo: IAuthRepository) {}
+  constructor(
+    private readonly repo: IAuthRepository,
+    private readonly nowFn: () => Date = () => new Date(),
+  ) {}
 
   private async issueSession(user: UserRecord) {
     const accessToken = signAccessToken({
@@ -45,6 +50,47 @@ export class AuthService {
       user: toPublicUser(user),
       accessToken,
       refreshToken: refresh.raw,
+    };
+  }
+
+  private async tryServeGraceWindow(
+    token: RefreshTokenRecord,
+    now: Date,
+  ): Promise<{
+    user: ReturnType<typeof toPublicUser>;
+    accessToken: string;
+    refreshToken: null;
+  } | null> {
+    if (!token.revokedAt || !token.replacedById) {
+      return null;
+    }
+
+    const elapsedMs = now.getTime() - token.revokedAt.getTime();
+    if (elapsedMs < 0 || elapsedMs > REFRESH_GRACE_WINDOW_MS) {
+      return null;
+    }
+
+    const replacement = await this.repo.findRefreshTokenById(
+      token.replacedById,
+    );
+    if (
+      !replacement ||
+      replacement.revokedAt !== null ||
+      replacement.expiresAt.getTime() <= now.getTime()
+    ) {
+      return null;
+    }
+
+    const accessToken = signAccessToken({
+      sub: token.user.id,
+      email: token.user.email,
+      role: token.user.role,
+    });
+
+    return {
+      user: toPublicUser(token.user),
+      accessToken,
+      refreshToken: null,
     };
   }
 
@@ -88,9 +134,11 @@ export class AuthService {
   }
 
   /**
-   * Refresh Token Rotation with Reuse Detection:
-   * - If a previously-revoked refresh token is presented again, someone may have
-   *   stolen the token -> immediately revoke ALL sessions for that user.
+   * Atomic Refresh Token Rotation with a 10-second multi-tab grace window:
+   * - Concurrent or rapid duplicate refreshes within 10s of rotation receive a
+   *   fresh access token without overwriting the newer cookie or logging the user out.
+   * - Reusing a rotated token after 10s triggers reuse detection and revokes all sessions.
+   * - Logout clears `replacedById` and revokes all tokens, ending the session immediately.
    */
   async refresh(rawRefreshToken: string | undefined) {
     if (!rawRefreshToken) {
@@ -100,6 +148,7 @@ export class AuthService {
       );
     }
 
+    const now = this.nowFn();
     const tokenHash = hashToken(rawRefreshToken);
     const stored = await this.repo.findRefreshToken(tokenHash);
 
@@ -111,14 +160,25 @@ export class AuthService {
     }
 
     if (stored.revokedAt !== null) {
+      const graceSession = await this.tryServeGraceWindow(stored, now);
+      if (graceSession) {
+        return graceSession;
+      }
+
       await this.repo.revokeAllUserRefreshTokens(stored.userId);
+      if (stored.replacedById !== null) {
+        throw AppError.unauthorized(
+          "Refresh token reuse detected. All sessions revoked — please sign in again.",
+          "TOKEN_REUSE_DETECTED",
+        );
+      }
       throw AppError.unauthorized(
-        "Refresh token reuse detected. All sessions revoked — please sign in again.",
-        "TOKEN_REUSE_DETECTED",
+        "Session has been revoked. Please sign in again.",
+        "SESSION_REVOKED",
       );
     }
 
-    if (stored.expiresAt.getTime() <= Date.now()) {
+    if (stored.expiresAt.getTime() <= now.getTime()) {
       await this.repo.revokeRefreshToken(stored.id);
       throw AppError.unauthorized(
         "Refresh token has expired. Please sign in again.",
@@ -126,14 +186,50 @@ export class AuthService {
       );
     }
 
-    // Rotate: revoke current token and issue a fresh pair
-    await this.repo.revokeRefreshToken(stored.id);
-    return this.issueSession(stored.user);
+    const nextRefresh = generateRefreshToken();
+    const rotation = await this.repo.rotateRefreshToken({
+      tokenId: stored.id,
+      userId: stored.userId,
+      nextTokenHash: nextRefresh.hash,
+      nextExpiresAt: nextRefresh.expiresAt,
+      now,
+    });
+
+    if (!rotation.rotated) {
+      // Another concurrent tab rotated or logged out this token first.
+      const latest = await this.repo.findRefreshToken(tokenHash);
+      if (latest) {
+        const graceSession = await this.tryServeGraceWindow(latest, now);
+        if (graceSession) {
+          return graceSession;
+        }
+      }
+
+      await this.repo.revokeAllUserRefreshTokens(stored.userId);
+      throw AppError.unauthorized(
+        "Session has been revoked. Please sign in again.",
+        "SESSION_REVOKED",
+      );
+    }
+
+    const accessToken = signAccessToken({
+      sub: stored.user.id,
+      email: stored.user.email,
+      role: stored.user.role,
+    });
+
+    return {
+      user: toPublicUser(stored.user),
+      accessToken,
+      refreshToken: nextRefresh.raw,
+    };
   }
 
   async logout(rawRefreshToken: string | undefined) {
     if (!rawRefreshToken) return;
-    await this.repo.revokeRefreshTokenByHash(hashToken(rawRefreshToken));
+    const stored = await this.repo.findRefreshToken(hashToken(rawRefreshToken));
+    if (!stored) return;
+    await this.repo.revokeAllUserRefreshTokens(stored.userId);
   }
 
   async getProfile(userId: string) {

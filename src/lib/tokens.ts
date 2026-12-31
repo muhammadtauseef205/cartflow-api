@@ -10,6 +10,7 @@ export interface AccessTokenPayload {
 }
 
 export const REFRESH_COOKIE_NAME = "cartflow_refresh";
+export const REFRESH_GRACE_WINDOW_MS = 10_000;
 
 export function signAccessToken(payload: AccessTokenPayload): string {
   return jwt.sign(payload, env.JWT_ACCESS_SECRET, {
@@ -57,7 +58,7 @@ export function setRefreshCookie(res: Response, rawToken: string) {
   res.cookie(REFRESH_COOKIE_NAME, rawToken, {
     httpOnly: true,
     secure: env.isProd,
-    sameSite: env.isProd ? "none" : "lax",
+    sameSite: "lax",
     path: "/api/v1/auth",
     maxAge: env.JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000,
   });
@@ -67,7 +68,7 @@ export function clearRefreshCookie(res: Response) {
   res.clearCookie(REFRESH_COOKIE_NAME, {
     httpOnly: true,
     secure: env.isProd,
-    sameSite: env.isProd ? "none" : "lax",
+    sameSite: "lax",
     path: "/api/v1/auth",
   });
 }

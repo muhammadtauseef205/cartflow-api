@@ -381,7 +381,6 @@ async function main() {
   }
 
   const demoCustomerHash = await bcrypt.hash("Demo1234!", 12);
-  const demoAdminHash = await bcrypt.hash("Admin1234!", 12);
 
   await prisma.user.upsert({
     where: { email: "demo@cartflow.dev" },
@@ -394,19 +393,56 @@ async function main() {
     },
   });
 
-  await prisma.user.upsert({
-    where: { email: "admin@cartflow.dev" },
-    update: {},
-    create: {
-      name: "CartFlow Admin",
-      email: "admin@cartflow.dev",
-      passwordHash: demoAdminHash,
-      role: UserRole.ADMIN,
-    },
-  });
+  const adminPassword = process.env.ADMIN_PASSWORD?.trim();
+  let adminSeedSummary = "skipped (ADMIN_PASSWORD not set)";
+
+  if (adminPassword) {
+    if (adminPassword.length < 8) {
+      throw new Error("ADMIN_PASSWORD must be at least 8 characters long.");
+    }
+
+    const existingAdmin = await prisma.user.findUnique({
+      where: { email: "admin@cartflow.dev" },
+    });
+
+    if (!existingAdmin) {
+      const adminHash = await bcrypt.hash(adminPassword, 12);
+      await prisma.user.create({
+        data: {
+          name: "CartFlow Admin",
+          email: "admin@cartflow.dev",
+          passwordHash: adminHash,
+          role: UserRole.ADMIN,
+        },
+      });
+      adminSeedSummary = "created";
+    } else {
+      const isSamePassword = await bcrypt.compare(
+        adminPassword,
+        existingAdmin.passwordHash,
+      );
+
+      if (!isSamePassword) {
+        const adminHash = await bcrypt.hash(adminPassword, 12);
+        await prisma.$transaction([
+          prisma.user.update({
+            where: { id: existingAdmin.id },
+            data: { passwordHash: adminHash },
+          }),
+          prisma.refreshToken.updateMany({
+            where: { userId: existingAdmin.id },
+            data: { revokedAt: new Date(), replacedById: null },
+          }),
+        ]);
+        adminSeedSummary = "password updated & all refresh tokens revoked";
+      } else {
+        adminSeedSummary = "unchanged";
+      }
+    }
+  }
 
   console.log(
-    `Seeded ${PRODUCTS.length} products, ${PROMO_CODES.length} promo codes, and 2 demo accounts.`,
+    `Seeded ${PRODUCTS.length} products, ${PROMO_CODES.length} promo codes, demo customer, and admin (${adminSeedSummary}).`,
   );
 }
 

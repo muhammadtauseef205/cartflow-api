@@ -24,8 +24,3 @@ export async function getHealth(req: Request, res: Response) {
     },
   });
 }
-
-export async function triggerAsyncErrorDemo(_req: Request, _res: Response) {
-  await Promise.resolve();
-  throw new Error("Simulated unexpected async failure");
-}
